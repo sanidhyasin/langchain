@@ -128,6 +128,37 @@ def test_merge_message_runs_content() -> None:
     assert messages == messages_model_copy
 
 
+def test_merge_message_runs_long_content_run() -> None:
+    """A long run of content-block messages merges correctly in a single pass.
+
+    Regression test for the quadratic-time merge: merging a run used to fold the
+    messages pairwise and re-derive the growing accumulator on every step. The merge
+    is now done in one pass, and the merged content/metadata must be unchanged.
+    """
+    n = 200
+    messages = [
+        AIMessage(
+            [{"type": "text", "text": f"m{i}"}],
+            id=str(i),
+            response_metadata={"input_tokens": i},
+        )
+        for i in range(n)
+    ]
+    messages_model_copy = [m.model_copy(deep=True) for m in messages]
+    expected = [
+        AIMessage(
+            [{"type": "text", "text": f"m{i}"} for i in range(n)],
+            id="0",
+            # Only the first message's `response_metadata` is retained.
+            response_metadata={"input_tokens": 0},
+        )
+    ]
+    actual = merge_message_runs(messages)
+    assert actual == expected
+    # Inputs must not be mutated.
+    assert messages == messages_model_copy
+
+
 def test_merge_messages_tool_messages() -> None:
     messages = [
         ToolMessage("foo", tool_call_id="1"),

@@ -1105,25 +1105,24 @@ def merge_message_runs(
         return []
     messages = convert_to_messages(messages)
     merged: list[BaseMessage] = []
+    run: list[BaseMessage] = []
     for msg in messages:
-        last = merged.pop() if merged else None
-        if not last:
-            merged.append(msg)
-        elif isinstance(msg, ToolMessage) or not isinstance(msg, last.__class__):
-            merged.extend([last, msg])
+        # `ToolMessage`s are never merged, and a message only joins the current run
+        # if it shares the run's type. `run[0].__class__` is used as the anchor so
+        # the comparison matches the legacy pairwise merge, whose accumulator always
+        # kept the first message's class.
+        if (
+            run
+            and not isinstance(msg, ToolMessage)
+            and isinstance(msg, run[0].__class__)
+        ):
+            run.append(msg)
         else:
-            last_chunk = _msg_to_chunk(last)
-            curr_chunk = _msg_to_chunk(msg)
-            if curr_chunk.response_metadata:
-                curr_chunk.response_metadata.clear()
-            if (
-                isinstance(last_chunk.content, str)
-                and isinstance(curr_chunk.content, str)
-                and last_chunk.content
-                and curr_chunk.content
-            ):
-                last_chunk.content += chunk_separator
-            merged.append(_chunk_to_msg(last_chunk + curr_chunk))
+            if run:
+                merged.append(_merge_message_run(run, chunk_separator))
+            run = [msg]
+    if run:
+        merged.append(_merge_message_run(run, chunk_separator))
     return merged
 
 
@@ -2179,6 +2178,47 @@ def _chunk_to_msg(chunk: BaseMessageChunk) -> BaseMessage:
     )
     msg = create_message(message=msg, error_code=ErrorCode.MESSAGE_COERCION_FAILURE)
     raise ValueError(msg)
+
+
+def _merge_message_run(run: list[BaseMessage], chunk_separator: str) -> BaseMessage:
+    """Merge a run of consecutive same-type messages into a single message.
+
+    The whole run is merged in a single pass using the variadic chunk addition
+    (`chunks[0] + chunks[1:]`), so the merged message is constructed (and validated
+    by Pydantic) only once. The legacy implementation folded the run pairwise and
+    re-derived the growing accumulator on every step, which made merging a run of
+    list/content-block messages quadratic in its length.
+
+    Args:
+        run: A non-empty list of messages of the same type to merge.
+        chunk_separator: String inserted between consecutive string contents.
+
+    Returns:
+        The merged message. A single-message run is returned unchanged.
+    """
+    if len(run) == 1:
+        return run[0]
+    chunks = [_msg_to_chunk(msg) for msg in run]
+    # Only the first message's `response_metadata` is retained, matching the legacy
+    # behavior where every subsequent chunk's `response_metadata` was cleared.
+    for chunk in chunks[1:]:
+        if chunk.response_metadata:
+            chunk.response_metadata.clear()
+    # Insert the separator between consecutive non-empty string contents, but only
+    # while the merged content is still a plain string (i.e. before any list /
+    # content-block message appears in the run). Prepending to the right-hand chunk
+    # is equivalent to the legacy approach of appending to the accumulator.
+    merged_is_str = isinstance(chunks[0].content, str)
+    merged_nonempty = merged_is_str and bool(chunks[0].content)
+    for chunk in chunks[1:]:
+        content = chunk.content
+        if isinstance(content, str):
+            if merged_is_str and merged_nonempty and content:
+                chunk.content = chunk_separator + content
+            merged_nonempty = merged_nonempty or bool(content)
+        else:
+            merged_is_str = False
+    return _chunk_to_msg(chunks[0] + chunks[1:])
 
 
 def _default_text_splitter(text: str) -> list[str]:
